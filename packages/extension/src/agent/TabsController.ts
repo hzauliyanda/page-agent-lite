@@ -1,0 +1,477 @@
+import { isContentScriptAllowed } from './RemotePageController'
+
+const PREFIX = '[TabsController]'
+
+const debug = console.debug.bind(console, `\x1b[90m${PREFIX}\x1b[0m`)
+
+function sendMessage(message: {
+	type: 'TAB_CONTROL'
+	action: TabAction
+	payload?: any
+}): Promise<any> {
+	return chrome.runtime.sendMessage(message).catch((error) => {
+		console.error(PREFIX, message.action, error)
+		return null
+	})
+}
+
+/**
+ * Controller for managing browser tabs.
+ * - live in the agent env (extension page or content script)
+ * - no chrome apis. call sw for tab operations
+ */
+export class TabsController {
+	currentTabId: number | null = null
+
+	private disposed = false
+	private port?: chrome.runtime.Port
+	private portRetries = 0
+
+	private windowId: number | null = null
+	private tabs: TabMeta[] = []
+	private initialTabId: number | null = null
+	private tabGroupId: number | null = null
+	private experimentalIncludeAllTabs = false
+	private task: string = ''
+
+	async init(task: string, options: TabsInitOptions = {}) {
+		const { includeInitialTab = true, experimentalIncludeAllTabs = false } = options
+		debug('init', task, options)
+
+		if (this.disposed) {
+			throw new Error('TabsController already disposed')
+		}
+
+		this.currentTabId = null
+		this.disposed = false
+		this.port = undefined
+		this.portRetries = 0
+
+		this.windowId = null
+		this.tabs = []
+		this.tabGroupId = null
+		this.initialTabId = null
+		this.experimentalIncludeAllTabs = experimentalIncludeAllTabs
+		this.task = task
+
+		const activeTabResult = await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'get_active_tab',
+		})
+
+		this.initialTabId = activeTabResult.tab?.id
+		this.windowId = activeTabResult.tab?.windowId
+
+		if (!this.initialTabId || !this.windowId) {
+			if (activeTabResult.error) {
+				throw new Error(activeTabResult.error)
+			} else {
+				throw new Error('Failed to get active tab')
+			}
+		}
+
+		this.connectTabEvents()
+
+		if (experimentalIncludeAllTabs) {
+			const allTabs = await sendMessage({
+				type: 'TAB_CONTROL',
+				action: 'get_window_tabs',
+				payload: { windowId: this.windowId },
+			})
+			for (const tab of allTabs.tabs as chrome.tabs.Tab[]) {
+				if (tab.id && !tab.pinned && isContentScriptAllowed(tab.url)) {
+					this.addTab({
+						id: tab.id,
+						isInitial: tab.id === this.initialTabId,
+						url: tab.url,
+						title: tab.title,
+						status: tab.status,
+					})
+				}
+			}
+			if (this.tabs.find((t) => t.id === this.initialTabId)) {
+				this.currentTabId = this.initialTabId
+				await this.createTabGroup([this.initialTabId])
+			}
+		} else if (includeInitialTab) {
+			const info = await sendMessage({
+				type: 'TAB_CONTROL',
+				action: 'get_tab_info',
+				payload: { tabId: this.initialTabId },
+			})
+
+			if (isContentScriptAllowed(info.url) && !info.pinned) {
+				this.currentTabId = this.initialTabId
+
+				this.addTab({
+					id: this.initialTabId,
+					isInitial: true,
+					url: info.url,
+					title: info.title,
+					status: info.status,
+				})
+
+				await this.createTabGroup([this.initialTabId])
+			}
+		}
+
+		await this.updateCurrentTabId(this.currentTabId)
+	}
+
+	async openNewTab(url: string): Promise<string> {
+		debug('openNewTab', url)
+
+		const result = await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'open_new_tab',
+			payload: { url },
+		})
+
+		if (!result.success) {
+			throw new Error(`Failed to open new tab: ${result.error}`)
+		}
+
+		const tabId = result.tabId as number
+
+		this.addTab({
+			id: tabId,
+			isInitial: false,
+			url: url,
+		})
+
+		if (!this.tabGroupId) {
+			await this.createTabGroup([tabId])
+		} else {
+			await sendMessage({
+				type: 'TAB_CONTROL',
+				action: 'add_tab_to_group',
+				payload: { tabId, groupId: this.tabGroupId },
+			})
+		}
+
+		await this.switchToTab(tabId)
+
+		return `✅ Opened new tab ID ${tabId} with URL ${url}`
+	}
+
+	async switchToTab(tabId: number): Promise<string> {
+		debug('switchToTab', tabId)
+
+		const targetTab = this.tabs.find((t) => t.id === tabId)
+		if (!targetTab) {
+			throw new Error(`Tab ID ${tabId} not found in tab list.`)
+		}
+
+		// Activate the tab in the browser
+		await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'activate_tab',
+			payload: { tabId },
+		})
+
+		await this.updateCurrentTabId(tabId)
+
+		return `✅ Switched to tab ID ${tabId}.`
+	}
+
+	async closeTab(tabId: number): Promise<string> {
+		debug('closeTab', tabId)
+
+		const targetTab = this.tabs.find((t) => t.id === tabId)
+		if (!targetTab) {
+			throw new Error(`Tab ID ${tabId} not found in tab list.`)
+		}
+		if (targetTab.isInitial) {
+			throw new Error(`Cannot close the initial tab ID ${tabId}.`)
+		}
+
+		const result = await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'close_tab',
+			payload: { tabId },
+		})
+
+		if (!result.success) {
+			throw new Error(result.error)
+		}
+
+		this.tabs = this.tabs.filter((t) => t.id !== tabId)
+
+		if (this.currentTabId === tabId) {
+			// Switch back to initial tab
+			await this.switchToTab(this.initialTabId!)
+		}
+
+		return `✅ Closed tab ID ${tabId}.`
+	}
+
+	private addTab(tab: TabMeta) {
+		this.tabs.push(tab)
+		debug('addTab', tab)
+	}
+
+	private async createTabGroup(tabIds: number[]): Promise<number | null> {
+		debug('createTabGroup', tabIds)
+
+		if (tabIds.length === 0) {
+			return null
+		}
+
+		const result = await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'create_tab_group',
+			payload: { tabIds, windowId: this.windowId },
+		})
+
+		if (!result.success) {
+			console.error(PREFIX, 'Failed to create tab group', result.error)
+			return null
+		}
+
+		this.tabGroupId = result.groupId
+
+		// Set group color and title
+		await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'update_tab_group',
+			payload: {
+				groupId: this.tabGroupId,
+				properties: {
+					color: randomColor(),
+					title: this.task.substring(0, 20),
+				},
+			},
+		})
+
+		return this.tabGroupId
+	}
+
+	private async updateTabGroup(groupId: number, tabIds: number[]) {
+		debug('updateTabGroup', groupId, tabIds)
+
+		await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'update_tab_group',
+			payload: {
+				groupId: groupId,
+				properties: {
+					color: randomColor(),
+					title: this.task.substring(0, 20),
+				},
+			},
+		})
+
+		await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'add_tab_to_group',
+			payload: { tabId: tabIds, groupId },
+		})
+	}
+
+	async getTabInfo(tabId: number): Promise<{ title: string; url; status?: 'loading' | 'unloaded' | 'complete' }> {
+		// use cached tab info if available
+		const tabMeta = this.tabs.find((t) => t.id === tabId)
+		if (tabMeta && tabMeta.url && tabMeta.title) {
+			return { title: tabMeta.title, url: tabMeta.url, status: tabMeta.status }
+		}
+
+		// otherwise, pull the latest tab info from the background script
+		debug('getTabInfo: pulling from background script', tabId)
+		const result = await sendMessage({
+			type: 'TAB_CONTROL',
+			action: 'get_tab_info',
+			payload: { tabId },
+		})
+
+		// Check for extension context invalidation (sendMessage returns null on error)
+		if (!result || result.error) {
+			const errorMsg = result?.error || 'Extension context invalidated'
+			console.error(PREFIX, 'getTabInfo failed:', errorMsg)
+			throw new Error(`Extension context invalidated: ${errorMsg}`)
+		}
+
+		if (tabMeta) {
+			tabMeta.url = result.url
+			tabMeta.title = result.title
+			tabMeta.status = result.status
+		}
+
+		return result
+	}
+
+	summarizeTabs(): string {
+		const lines: string[] = []
+		for (const tab of this.tabs) {
+			const marker = tab.id === this.currentTabId ? '* ' : '  '
+			const title = tab.title || tab.url || '(no title)'
+			lines.push(`${marker}Tab ${tab.id}: ${title}`)
+		}
+		if (lines.length === 0) {
+			return '(No tabs available)'
+		}
+		return 'Current tabs:\n' + lines.join('\n')
+	}
+
+	private async waitUntilTabLoaded(tabId: number) {
+		try {
+			await waitUntil(
+				async () => {
+					try {
+						const info = await this.getTabInfo(tabId)
+						return info.status === 'complete'
+					} catch (error) {
+						// Check for extension context invalidation
+						if (error instanceof Error && error.message.includes('Extension context invalidated')) {
+							console.error(PREFIX, 'Extension context invalidated - please refresh the page')
+							throw new Error('EXTENSION_CONTEXT_INVALIDATED')
+						}
+						throw error
+					}
+				},
+				30_000,
+				`Tab ${tabId} did not finish loading in 30 seconds`
+			)
+		} catch (error) {
+			if (error instanceof Error && error.message === 'EXTENSION_CONTEXT_INVALIDATED') {
+				throw new Error(
+					'Extension context was invalidated. This happens when the extension is reloaded. Please refresh this page (F5 or Ctrl+R) to inject the new content script and try again.'
+				)
+			}
+			throw error
+		}
+	}
+
+
+	private connectTabEvents() {
+		debug('connectTabEvents')
+
+		this.port = chrome.runtime.connect({ name: 'tab-events' })
+
+		this.port.onMessage.addListener((message) => {
+			debug('Received tab event:', message)
+
+			if (message.type === 'tab_created') {
+				const { tab } = message
+				if (!this.experimentalIncludeAllTabs) return
+
+				this.addTab({
+					id: tab.id,
+					isInitial: false,
+					url: tab.url,
+					title: tab.title,
+					status: tab.status,
+				})
+			} else if (message.type === 'tab_updated') {
+				const { tabId } = message
+				const tab = this.tabs.find((t) => t.id === tabId)
+				if (tab) {
+					tab.url = message.tab.url
+					tab.title = message.tab.title
+					tab.status = message.tab.status
+				}
+			} else if (message.type === 'tab_removed') {
+				const { tabId } = message
+				this.tabs = this.tabs.filter((t) => t.id !== tabId)
+				debug('Tab removed from tracking', tabId)
+			}
+		})
+
+		this.port.onDisconnect.addListener(() => {
+			debug('Port disconnected')
+			this.port = undefined
+
+			// Retry connection
+			if (!this.disposed && this.portRetries < 3) {
+				this.portRetries++
+				setTimeout(() => this.connectTabEvents(), 1000)
+			}
+		})
+	}
+
+	async updateCurrentTabId(tabId: number | null) {
+		debug('updateCurrentTabId', tabId)
+
+		this.currentTabId = tabId
+		await chrome.storage.local.set({ currentTabId: tabId })
+	}
+
+	dispose() {
+		debug('dispose')
+		this.disposed = true
+		this.port?.disconnect()
+		this.port = undefined
+
+		// Remove tab group
+		if (this.tabGroupId) {
+			chrome.tabGroups
+				.update(this.tabGroupId, { color: 'grey', collapsed: true })
+				.catch((e) => {
+					console.warn(PREFIX, 'Failed to collapse tab group on dispose', e)
+				})
+		}
+	}
+}
+
+export interface TabsInitOptions {
+	includeInitialTab?: boolean
+	experimentalIncludeAllTabs?: boolean
+}
+
+export type TabAction =
+	| 'get_active_tab'
+	| 'get_tab_info'
+	| 'open_new_tab'
+	| 'create_tab_group'
+	| 'update_tab_group'
+	| 'add_tab_to_group'
+	| 'close_tab'
+	| 'activate_tab'
+	| 'navigate_tab'
+	| 'get_tab_title'
+	| 'get_window_tabs'
+
+interface TabMeta {
+	id: number
+	isInitial: boolean
+	url?: string
+	title?: string
+	status?: 'loading' | 'unloaded' | 'complete'
+}
+
+const TAB_GROUP_COLORS = ['blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan'] as const
+
+type TabGroupColor = (typeof TAB_GROUP_COLORS)[number]
+
+function randomColor(): TabGroupColor {
+	return TAB_GROUP_COLORS[Math.floor(Math.random() * TAB_GROUP_COLORS.length)]
+}
+
+/**
+ * Wait until condition becomes true
+ * @returns Returns when condition becomes true, throws otherwise
+ * @param timeoutMS Timeout in milliseconds, default 1 minutes, throws error on timeout
+ * @param error Error object to reject on timeout. If not provided, will resolve with false
+ */
+export async function waitUntil(
+	check: () => boolean | Promise<boolean>,
+	timeoutMS = 60_000,
+	error?: string
+): Promise<boolean> {
+	if (await check()) return true
+
+	return new Promise((resolve, reject) => {
+		const start = Date.now()
+		const poll = async () => {
+			if (await check()) return resolve(true)
+			if (Date.now() - start > timeoutMS) {
+				if (error) {
+					return reject(new Error(error))
+				} else {
+					return resolve(false)
+				}
+			}
+			setTimeout(poll, 100)
+		}
+		setTimeout(poll, 100)
+	})
+}

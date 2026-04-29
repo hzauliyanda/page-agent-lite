@@ -1,0 +1,546 @@
+import type { PageAgentCore } from '@page-agent/core'
+import type { MultiPageAgent } from '../agent/MultiPageAgent'
+import type { ExecutionMode, ExecutionResult, RecordedOperation, StepResult } from './scriptTypes'
+
+/**
+ * ScriptExecutor - Executes Playwright scripts using browser content scripts
+ *
+ * This implementation converts Playwright code to browser-executable JavaScript
+ * and runs it directly in the page via content scripts. This avoids complex
+ * XPath-to-index mapping and is more reliable.
+ *
+ * Key features:
+ * - Parses Playwright code to extract operations
+ * - Converts operations to browser-executable code
+ * - Executes in content script for direct DOM access
+ * - Supports both new-tab and current-tab execution modes
+ * - Records execution results for each step
+ */
+export class ScriptExecutor {
+	private agent: MultiPageAgent
+	private tabId: number | null = null
+	private results: StepResult[] = []
+	private startTime: number = 0
+
+	constructor(agent: MultiPageAgent) {
+		this.agent = agent
+	}
+
+	/**
+	 * Execute a Playwright script
+	 * @param script - Playwright TypeScript code
+	 * @param mode - Execution mode (new-tab or current-tab)
+	 * @returns Execution result with success status and step results
+	 */
+	async execute(script: string, mode: ExecutionMode): Promise<ExecutionResult> {
+		this.startTime = Date.now()
+		this.results = []
+
+		try {
+			// Parse the script to extract operations
+			const operations = this.parseCode(script)
+
+			if (operations.length === 0) {
+				throw new Error('No operations found in script')
+			}
+
+			console.log(`[ScriptExecutor] Executing ${operations.length} operations in ${mode} mode`)
+
+			// Setup tab for execution
+			await this.setupExecutionTab(mode, operations)
+
+			// Wait a bit for the page to load
+			await this.waitForPageLoad()
+
+			// Execute each operation
+			for (let i = 0; i < operations.length; i++) {
+				const op = operations[i]
+				console.log(`[ScriptExecutor] Step ${i + 1}/${operations.length}: ${op.type}`)
+
+				const result = await this.executeOperation(op)
+				this.results.push(result)
+
+				// Stop on first error
+				if (result.status === 'error') {
+					console.error(`[ScriptExecutor] Step ${i + 1} failed:`, result.error)
+					break
+				}
+
+				// Small delay between operations
+				await this.sleep(300)
+			}
+
+			const duration = (Date.now() - this.startTime) / 1000
+			const successCount = this.results.filter((r) => r.status === 'success').length
+			const successRate = successCount / this.results.length
+
+			return {
+				success: successCount === this.results.length,
+				successRate,
+				duration,
+				results: this.results,
+			}
+		} catch (error) {
+			const duration = (Date.now() - this.startTime) / 1000
+			console.error('[ScriptExecutor] Execution failed:', error)
+			return {
+				success: false,
+				successRate: 0,
+				duration,
+				results: this.results,
+			}
+		} finally {
+			// Clean up
+			this.tabId = null
+		}
+	}
+
+	/**
+	 * Parse Playwright code to extract operations
+	 * @param code - Playwright TypeScript code
+	 * @returns Array of recorded operations
+	 */
+	parseCode(code: string): RecordedOperation[] {
+		const operations: RecordedOperation[] = []
+		const lines = code.split('\n')
+
+		for (const line of lines) {
+			const trimmed = line.trim()
+
+			// Skip empty lines and comments
+			if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) {
+				continue
+			}
+
+			// Skip imports and test wrapper
+			if (
+				trimmed.startsWith('import') ||
+				trimmed.startsWith("test('") ||
+				trimmed === '});' ||
+				trimmed === '});'
+			) {
+				continue
+			}
+
+			const type = this.parseOperationType(trimmed)
+			if (!type) {
+				console.warn(`[ScriptExecutor] Unknown operation type: ${trimmed}`)
+				continue
+			}
+
+			const operation: RecordedOperation = {
+				id: crypto.randomUUID(),
+				type,
+				xpath: '',
+				timestamp: Date.now(),
+			}
+
+			// Extract parameters based on operation type
+			switch (type) {
+				case 'goto':
+				operation.value = this.extractGotoURL(trimmed) || ''
+					operation.xpath = ''
+					break
+
+				case 'click':
+					operation.xpath = this.extractXPath(trimmed) || ''
+					break
+
+				case 'fill':
+					operation.xpath = this.extractXPath(trimmed) || ''
+					operation.value = this.extractValue(trimmed) || ''
+					break
+
+				case 'selectOption':
+					operation.xpath = this.extractXPath(trimmed) || ''
+					operation.value = this.extractValue(trimmed) || ''
+					break
+
+				case 'waitForTimeout':
+					operation.value = this.extractValue(trimmed) || '0'
+					operation.xpath = ''
+					break
+			}
+
+			operations.push(operation)
+		}
+
+		return operations
+	}
+
+	/**
+	 * Parse operation type from code line
+	 */
+	private parseOperationType(line: string): RecordedOperation['type'] | null {
+		if (line.includes('.goto(')) return 'goto'
+		if (line.includes('.click(')) return 'click'
+		if (line.includes('.fill(')) return 'fill'
+		if (line.includes('.selectOption(')) return 'selectOption'
+		if (line.includes('.waitForTimeout(')) return 'waitForTimeout'
+		return null
+	}
+
+	/**
+	 * Extract XPath from code line
+	 */
+	private extractXPath(line: string): string | null {
+		// Match: page.locator("xpath") or page.locator('xpath')
+		const locatorMatch = line.match(/\.locator\(["']([^"']+)["']\)/)
+		if (locatorMatch) {
+			return locatorMatch[1]
+		}
+
+		// Match: getByText('xxx') or getByRole('button', { name: 'xxx' })
+		const textMatch = line.match(/getByText\(['"`]([^'"`]+)['"`]\)/)
+		if (textMatch) {
+			return `//text()[contains(., '${textMatch[1]}')]`
+		}
+
+		return null
+	}
+
+	/**
+	 * Extract URL from goto operation
+	 */
+	private extractGotoURL(line: string): string | null {
+		const match = line.match(/\.goto\(['"`]([^'"`]+)['"`]\)/)
+		return match ? match[1] : null
+	}
+
+	/**
+	 * Extract value from operation
+	 */
+	private extractValue(line: string): string | null {
+		// Match: .fill('value') or .fill("value")
+		const fillMatch = line.match(/\.fill\(["']([^"']+)["']\)/)
+		if (fillMatch) return fillMatch[1]
+
+		// Match: .selectOption({ label: 'value' }) or .selectOption('value')
+		const selectMatch = line.match(/\.selectOption\([^)]*?['"]([^'"]+)['"][^)]*?\)/)
+		if (selectMatch) return selectMatch[1]
+
+		// Match: .waitForTimeout(1000)
+		const timeoutMatch = line.match(/\.waitForTimeout\((\d+)\)/)
+		if (timeoutMatch) return (parseInt(timeoutMatch[1]) / 1000).toString()
+
+		return null
+	}
+
+	/**
+	 * Setup execution tab based on mode
+	 */
+	private async setupExecutionTab(
+		mode: ExecutionMode,
+		operations: RecordedOperation[]
+	): Promise<void> {
+		if (mode === 'new-tab') {
+			// Create a new tab for execution
+			const tab = await chrome.tabs.create({ url: 'about:blank' })
+			this.tabId = tab.id || null
+		} else {
+			// Use current active tab
+			const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+			this.tabId = tab.id || null
+		}
+
+		if (!this.tabId) {
+			throw new Error('Failed to get tab for execution')
+		}
+
+		// If first operation is goto, navigate there
+		if (operations[0]?.type === 'goto' && operations[0].value) {
+			await chrome.tabs.update(this.tabId, { url: operations[0].value })
+
+			// Wait for page to load after navigation
+			console.log('[ScriptExecutor] Waiting for page to load...')
+			await this.waitForPageLoad()
+
+			// Additional wait to ensure page is fully interactive
+			console.log('[ScriptExecutor] Waiting for page to be interactive...')
+			await this.sleep(2000)
+
+			// Remove goto from operations since we already navigated
+			operations.shift()
+		}
+	}
+
+	/**
+	 * Execute a single operation
+	 */
+	private async executeOperation(op: RecordedOperation): Promise<StepResult> {
+		try {
+			if (!this.tabId) {
+				throw new Error('No active tab')
+			}
+
+			console.log(`[ScriptExecutor] Executing: ${op.type}`, op)
+
+			let result: string
+
+			switch (op.type) {
+				case 'click':
+					result = await this.executeClick(op.xpath)
+					break
+
+				case 'fill':
+					result = await this.executeFill(op.xpath, op.value || '')
+					break
+
+				case 'selectOption':
+					result = await this.executeSelectOption(op.xpath, op.value || '')
+					break
+
+				case 'waitForTimeout':
+					result = await this.executeWait(parseFloat(op.value || '0'))
+					break
+
+				default:
+					throw new Error(`Unknown operation type: ${op.type}`)
+			}
+
+			console.log(`[ScriptExecutor] ✅ Success:`, result)
+
+			return {
+				step: op,
+				status: 'success',
+				result,
+			}
+		} catch (error) {
+			const errorMsg = error instanceof Error ? error.message : String(error)
+			console.error(`[ScriptExecutor] ❌ Failed: ${op.type}`, errorMsg)
+			console.error(`[ScriptExecutor] Operation details:`, op)
+
+			return {
+				step: op,
+				status: 'error',
+				error: error as Error,
+			}
+		}
+	}
+
+	/**
+	 * Execute click operation in content script
+	 */
+	private async executeClick(xpath: string): Promise<string> {
+		console.log(`[ScriptExecutor] Clicking XPath: ${xpath}`)
+
+		const result = await this.executeInPage(`
+			(() => {
+				try {
+					const xpath = "${xpath.replace(/"/g, '\\"')}";
+					console.log('[ScriptExecutor] In-page: Finding element with XPath:', xpath);
+
+					const result = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+					const element = result.singleNodeValue;
+
+					if (!element) {
+						console.error('[ScriptExecutor] In-page: Element not found');
+						return { success: false, error: 'Element not found: ' + xpath };
+					}
+
+					console.log('[ScriptExecutor] In-page: Found element, clicking:', element.tagName);
+					(element as HTMLElement).click();
+					console.log('[ScriptExecutor] In-page: Click successful');
+					return { success: true, message: 'Clicked element: ' + element.tagName };
+				} catch (error) {
+					console.error('[ScriptExecutor] In-page: Error:', error);
+					return { success: false, error: (error as Error).message };
+				}
+			})()
+		`)
+
+		if (!result.success) {
+			throw new Error(result.error || 'Click failed')
+		}
+
+		return result.message || '✅ Clicked element'
+	}
+
+	/**
+	 * Execute fill operation in content script
+	 */
+	private async executeFill(xpath: string, value: string): Promise<string> {
+		const result = await this.executeInPage(`
+			(() => {
+				try {
+					const xpath = "${xpath.replace(/"/g, '\\"')}";
+					const result = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+					const element = result.singleNodeValue;
+					if (!element) {
+						return { success: false, error: 'Element not found' };
+					}
+					(element as HTMLInputElement).value = "${value.replace(/"/g, '\\"')}";
+					(element as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+					(element as HTMLInputElement).dispatchEvent(new Event('change', { bubbles: true }));
+					return { success: true, message: 'Filled value' };
+				} catch (error) {
+					return { success: false, error: (error as Error).message };
+				}
+			})()
+		`)
+
+		if (!result.success) {
+			throw new Error(result.error || 'Fill failed')
+		}
+
+		return result.message || '✅ Filled value'
+	}
+
+	/**
+	 * Execute select option in content script
+	 */
+	private async executeSelectOption(xpath: string, value: string): Promise<string> {
+		const result = await this.executeInPage(`
+			(() => {
+				try {
+					const xpath = "${xpath.replace(/"/g, '\\"')}";
+					const result = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+					const element = result.singleNodeValue;
+					if (!element) {
+						return { success: false, error: 'Element not found' };
+					}
+					const select = element as HTMLSelectElement;
+					const options = Array.from(select.options);
+					const option = options.find(opt => opt.text === "${value.replace(/"/g, '\\"')}" || opt.value === "${value.replace(/"/g, '\\"')}");
+					if (option) {
+						select.value = option.value;
+						select.dispatchEvent(new Event('change', { bubbles: true }));
+						return { success: true, message: 'Selected option' };
+					}
+					return { success: false, error: 'Option not found' };
+				} catch (error) {
+					return { success: false, error: (error as Error).message };
+				}
+			})()
+		`)
+
+		if (!result.success) {
+			throw new Error(result.error || 'Select option failed')
+		}
+
+		return result.message || '✅ Selected option'
+	}
+
+	/**
+	 * Execute wait operation
+	 */
+	private async executeWait(seconds: number): Promise<string> {
+		await this.sleep(seconds * 1000)
+		return `⏱ Waited for ${seconds} seconds`
+	}
+
+	/**
+	 * Execute JavaScript code in the page context via content script
+	 */
+	private async executeInPage(code: string): Promise<{ success: boolean; message?: string; error?: string }> {
+		if (!this.tabId) {
+			throw new Error('No active tab')
+		}
+
+		try {
+			console.log('[ScriptExecutor] Executing code in tab:', this.tabId)
+			console.log('[ScriptExecutor] Code to execute:', code.substring(0, 200))
+
+			// Send message to content script to execute code
+			const response = await chrome.tabs.sendMessage(this.tabId, {
+				type: 'SCRIPT_EXECUTOR_EXECUTE',
+				code: code,
+			})
+
+			console.log('[ScriptExecutor] Execution result:', response)
+
+			return response as { success: boolean; message?: string; error?: string }
+		} catch (error) {
+			console.error('[ScriptExecutor] executeInPage failed:', error)
+			console.error('[ScriptExecutor] Error details:', (error as Error).message)
+
+			// If content script is not loaded, try to inject it
+			if ((error as Error).message.includes('Receiving end does not exist')) {
+				console.log('[ScriptExecutor] Content script not loaded, injecting...')
+				return await this.injectAndExecute(code)
+			}
+
+			return { success: false, error: (error as Error).message }
+		}
+	}
+
+	/**
+	 * Inject a content script and execute code
+	 */
+	private async injectAndExecute(code: string): Promise<{ success: boolean; message?: string; error?: string }> {
+		if (!this.tabId) {
+			return { success: false, error: 'No active tab' }
+		}
+
+		try {
+			console.log('[ScriptExecutor] Injecting script into tab:', this.tabId)
+
+			// Inject a simple content script that can execute code
+			const results = await chrome.scripting.executeScript({
+				target: { tabId: this.tabId },
+				func: executeCodeInPage,
+				args: [code],
+			})
+
+			console.log('[ScriptExecutor] Injection result:', results)
+
+			const result = results[0]?.result as { success: boolean; message?: string; error?: string }
+			return result || { success: false, error: 'No result returned' }
+		} catch (error) {
+			console.error('[ScriptExecutor] Injection failed:', error)
+			return { success: false, error: (error as Error).message }
+		}
+	}
+}
+
+/**
+ * Helper function to execute code in page context
+ * This function is serialized and injected into the page
+ */
+function executeCodeInPage(code: string): { success: boolean; message?: string; error?: string } {
+	try {
+		console.log('[InjectedScript] Executing code:', code.substring(0, 100))
+
+			// First check if already complete
+			chrome.tabs.get(this.tabId!, (tab) => {
+				if (chrome.runtime.lastError || !tab) {
+					console.error('[ScriptExecutor] waitForPageLoad: Tab not found')
+					resolve()
+					return
+				}
+
+				if (tab.status === 'complete') {
+					console.log('[ScriptExecutor] waitForPageLoad: Already complete')
+					resolve()
+					return
+				}
+
+				console.log('[ScriptExecutor] waitForPageLoad: Current status:', tab.status)
+
+				const listener = (tabId: number, changeInfo: chrome.tabs.Tab) => {
+					if (tabId === this.tabId && changeInfo.status === 'complete') {
+						console.log('[ScriptExecutor] waitForPageLoad: Loading complete')
+						chrome.tabs.onUpdated.removeListener(listener)
+						resolve()
+					}
+				}
+
+				chrome.tabs.onUpdated.addListener(listener)
+
+				// Timeout after 10 seconds (increased from 5)
+				setTimeout(() => {
+					chrome.tabs.onUpdated.removeListener(listener)
+					console.log('[ScriptExecutor] waitForPageLoad: Timeout after 10s')
+					resolve()
+				}, 10000)
+			})
+		})
+	}
+
+	/**
+	 * Sleep for specified milliseconds
+	 */
+	private sleep(ms: number): Promise<void> {
+		return new Promise((resolve) => setTimeout(resolve, ms))
+	}
+}

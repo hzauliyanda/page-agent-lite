@@ -1,0 +1,13 @@
+{
+	"name": "page-agent-script-runner",
+	"version": "1.0.0",
+	"description": "Local script executor for Page Agent extension",
+	"main": "scripts/run-script.js",
+	"scripts": {
+		"run": "node scripts/run-script.js",
+		"run:headless": "node scripts/run-script.js --headless"
+	},
+	"dependencies": {
+		"playwright": "^1.40.0"
+	}
+}
