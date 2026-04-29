@@ -336,6 +336,10 @@ export class TabsController {
 				30_000,
 				`Tab ${tabId} did not finish loading in 30 seconds`
 			)
+
+			// Additional wait for DOM to stabilize after page load
+			debug('waitUntilTabLoaded: waiting 2 seconds for DOM to stabilize')
+			await new Promise(resolve => setTimeout(resolve, 2000))
 		} catch (error) {
 			if (error instanceof Error && error.message === 'EXTENSION_CONTEXT_INVALIDATED') {
 				throw new Error(
