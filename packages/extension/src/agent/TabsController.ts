@@ -318,38 +318,56 @@ export class TabsController {
 	}
 
 	private async waitUntilTabLoaded(tabId: number) {
-		try {
-			await waitUntil(
-				async () => {
-					try {
-						const info = await this.getTabInfo(tabId)
-						return info.status === 'complete'
-					} catch (error) {
-						// Check for extension context invalidation
-						if (error instanceof Error && error.message.includes('Extension context invalidated')) {
-							console.error(PREFIX, 'Extension context invalidated - please refresh the page')
-							throw new Error('EXTENSION_CONTEXT_INVALIDATED')
-						}
-						throw error
+		debug('waitUntilTabLoaded', tabId)
+
+		// Wait for tab status to be complete
+		await waitUntil(
+			async () => {
+				try {
+					const info = await this.getTabInfo(tabId)
+					return info.status === 'complete'
+				} catch (error) {
+					// Check for extension context invalidation
+					if (error instanceof Error && error.message.includes('Extension context invalidated')) {
+						console.error(PREFIX, 'Extension context invalidated - please refresh the page')
+						throw new Error('EXTENSION_CONTEXT_INVALIDATED')
 					}
-				},
-				30_000,
-				`Tab ${tabId} did not finish loading in 30 seconds`
-			)
+					throw error
+				}
+			},
+			30_000,
+			`Tab ${tabId} did not finish loading in 30 seconds`
+		)
 
-			// Additional wait for DOM to stabilize after page load
-			debug('waitUntilTabLoaded: waiting 2 seconds for DOM to stabilize')
-			await new Promise(resolve => setTimeout(resolve, 2000))
-		} catch (error) {
-			if (error instanceof Error && error.message === 'EXTENSION_CONTEXT_INVALIDATED') {
-				throw new Error(
-					'Extension context was invalidated. This happens when the extension is reloaded. Please refresh this page (F5 or Ctrl+R) to inject the new content script and try again.'
-				)
-			}
-			throw error
-		}
+		// Wait for content script to be ready by testing communication
+		debug('waitUntilTabLoaded: waiting for content script to be ready')
+		await waitUntil(
+			async () => {
+				try {
+					const result = await sendMessage({
+						type: 'TAB_CONTROL',
+						action: 'get_tab_info',
+						payload: { tabId },
+					})
+
+					// Try sending a test message to content script
+					const testResult = await chrome.tabs.sendMessage(tabId, {
+						type: 'PAGE_CONTROL',
+						action: 'get_browser_state',
+						payload: [],
+					}).catch(() => null)
+
+					return testResult !== null
+				} catch (error) {
+					return false
+				}
+			},
+			10_000,
+			`Content script not ready in tab ${tabId} after 10 seconds`
+		)
+
+		debug('waitUntilTabLoaded: tab and content script ready', tabId)
 	}
-
 
 	private connectTabEvents() {
 		debug('connectTabEvents')
