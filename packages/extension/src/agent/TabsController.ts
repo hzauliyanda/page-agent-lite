@@ -156,6 +156,11 @@ export class TabsController {
 		await this.waitUntilTabLoaded(tabId)
 		debug('openNewTab: tab loaded', tabId)
 
+		// Wait for DOM tree to be indexed in the new tab
+		debug('openNewTab: waiting for DOM tree indexing')
+		await this.waitForDOMTreeIndexed(tabId)
+		debug('openNewTab: DOM tree ready', tabId)
+
 		return `✅ Opened new tab ID ${tabId} with URL ${url}`
 	}
 
@@ -334,6 +339,28 @@ export class TabsController {
 			},
 			30_000,
 			`Tab ${tabId} did not finish loading in 30 seconds`
+		)
+	}
+
+	private async waitForDOMTreeIndexed(tabId: number) {
+		// Wait for DOM tree to be indexed by testing if we can get browser state
+		await waitUntil(
+			async () => {
+				try {
+					const result = await chrome.tabs.sendMessage(tabId, {
+						type: 'PAGE_CONTROL',
+						action: 'get_browser_state',
+						payload: [],
+					})
+					// If we get a successful response with tree data, DOM is indexed
+					return result && result.success !== false
+				} catch (error) {
+					// Keep trying if message fails (content script not ready yet)
+					return false
+				}
+			},
+			15_000,
+			`DOM tree not indexed in tab ${tabId} after 15 seconds`
 		)
 	}
 
