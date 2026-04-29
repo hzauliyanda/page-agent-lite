@@ -136,7 +136,7 @@ export class TabsController {
 		this.addTab({
 			id: tabId,
 			isInitial: false,
-			// Don't set url/title/status here - let getTabInfo fetch fresh data from background
+			url: url,
 		})
 
 		if (!this.tabGroupId) {
@@ -276,7 +276,7 @@ export class TabsController {
 	async getTabInfo(tabId: number): Promise<{ title: string; url; status?: 'loading' | 'unloaded' | 'complete' }> {
 		// use cached tab info if available
 		const tabMeta = this.tabs.find((t) => t.id === tabId)
-		if (tabMeta && tabMeta.isInitial && tabMeta.url && tabMeta.title) {
+		if (tabMeta && tabMeta.url && tabMeta.title) {
 			return { title: tabMeta.title, url: tabMeta.url, status: tabMeta.status }
 		}
 
@@ -318,9 +318,6 @@ export class TabsController {
 	}
 
 	private async waitUntilTabLoaded(tabId: number) {
-		debug('waitUntilTabLoaded', tabId)
-
-		// Wait for tab status to be complete
 		await waitUntil(
 			async () => {
 				try {
@@ -338,12 +335,6 @@ export class TabsController {
 			30_000,
 			`Tab ${tabId} did not finish loading in 30 seconds`
 		)
-
-		// Give content script a moment to initialize after page load
-		debug('waitUntilTabLoaded: waiting for content script initialization')
-		await new Promise(resolve => setTimeout(resolve, 1000))
-
-		debug('waitUntilTabLoaded: tab ready', tabId)
 	}
 
 	private connectTabEvents() {
