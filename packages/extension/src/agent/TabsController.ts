@@ -339,34 +339,11 @@ export class TabsController {
 			`Tab ${tabId} did not finish loading in 30 seconds`
 		)
 
-		// Wait for content script to be ready by testing communication
-		debug('waitUntilTabLoaded: waiting for content script to be ready')
-		await waitUntil(
-			async () => {
-				try {
-					const result = await sendMessage({
-						type: 'TAB_CONTROL',
-						action: 'get_tab_info',
-						payload: { tabId },
-					})
+		// Give content script a moment to initialize after page load
+		debug('waitUntilTabLoaded: waiting for content script initialization')
+		await new Promise(resolve => setTimeout(resolve, 1000))
 
-					// Try sending a test message to content script
-					const testResult = await chrome.tabs.sendMessage(tabId, {
-						type: 'PAGE_CONTROL',
-						action: 'get_browser_state',
-						payload: [],
-					}).catch(() => null)
-
-					return testResult !== null
-				} catch (error) {
-					return false
-				}
-			},
-			10_000,
-			`Content script not ready in tab ${tabId} after 10 seconds`
-		)
-
-		debug('waitUntilTabLoaded: tab and content script ready', tabId)
+		debug('waitUntilTabLoaded: tab ready', tabId)
 	}
 
 	private connectTabEvents() {
