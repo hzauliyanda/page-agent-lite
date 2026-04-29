@@ -136,7 +136,7 @@ export class TabsController {
 		this.addTab({
 			id: tabId,
 			isInitial: false,
-			url: url,
+			// Don't set url/title/status here - let getTabInfo fetch fresh data from background
 		})
 
 		if (!this.tabGroupId) {
@@ -276,7 +276,7 @@ export class TabsController {
 	async getTabInfo(tabId: number): Promise<{ title: string; url; status?: 'loading' | 'unloaded' | 'complete' }> {
 		// use cached tab info if available
 		const tabMeta = this.tabs.find((t) => t.id === tabId)
-		if (tabMeta && tabMeta.url && tabMeta.title) {
+		if (tabMeta && tabMeta.isInitial && tabMeta.url && tabMeta.title) {
 			return { title: tabMeta.title, url: tabMeta.url, status: tabMeta.status }
 		}
 
