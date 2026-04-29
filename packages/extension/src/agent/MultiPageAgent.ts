@@ -80,9 +80,8 @@ export class MultiPageAgent extends PageAgentCore {
 			},
 
 			onBeforeStep: async (agent) => {
-				if (!tabsController.currentTabId) return
-				// make sure the current tab is loaded before the step starts
-				await tabsController.waitUntilTabLoaded(tabsController.currentTabId!)
+				// Tab loading is now handled within openNewTab itself
+				// No need to wait here
 			},
 
 			onDispose: () => {

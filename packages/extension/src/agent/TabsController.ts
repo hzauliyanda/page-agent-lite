@@ -151,6 +151,11 @@ export class TabsController {
 
 		await this.switchToTab(tabId)
 
+		// Wait for the new tab to finish loading
+		debug('openNewTab: waiting for tab to load', tabId)
+		await this.waitUntilTabLoaded(tabId)
+		debug('openNewTab: tab loaded', tabId)
+
 		return `✅ Opened new tab ID ${tabId} with URL ${url}`
 	}
 
