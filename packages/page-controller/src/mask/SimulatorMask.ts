@@ -127,7 +127,9 @@ export class SimulatorMask extends EventTarget {
 		borderLayer.className = cursorStyles.cursorBorder
 		this.#cursor.appendChild(borderLayer)
 
+		// IMPORTANT: Add cursor to wrapper so it's in the DOM
 		this.wrapper.appendChild(this.#cursor)
+
 	}
 
 	#moveCursorToTarget() {
